@@ -75,6 +75,59 @@ function optionalLayoutMode(value) {
   return value === "two-column" ? "two-column" : "standard";
 }
 
+function normalizeSharePermission(value) {
+  return value === "viewer" ? "viewer" : "editor";
+}
+
+function normalizePresenceActivity(value) {
+  return value === "viewing" ? "viewing" : "editing";
+}
+
+function createPresenceTracker() {
+  const ttlMs = 35_000;
+  const entries = new Map();
+
+  function cleanup(documentId) {
+    const now = Date.now();
+    const documentEntries = entries.get(documentId) ?? [];
+    const nextEntries = documentEntries.filter(
+      (entry) => now - new Date(entry.lastSeen).getTime() < ttlMs,
+    );
+
+    if (nextEntries.length > 0) {
+      entries.set(documentId, nextEntries);
+    } else {
+      entries.delete(documentId);
+    }
+
+    return nextEntries;
+  }
+
+  return {
+    update(documentId, userId, userName, activity) {
+      const nextEntries = cleanup(documentId);
+      const nextLastSeen = new Date().toISOString();
+      const existing = nextEntries.find((entry) => entry.userId === userId);
+
+      if (existing) {
+        existing.userName = userName;
+        existing.activity = activity;
+        existing.lastSeen = nextLastSeen;
+      } else {
+        nextEntries.push({
+          userId,
+          userName,
+          activity,
+          lastSeen: nextLastSeen,
+        });
+      }
+
+      entries.set(documentId, nextEntries);
+      return [...nextEntries].sort((left, right) => left.userName.localeCompare(right.userName));
+    },
+  };
+}
+
 async function serveStaticAsset(pathname, response) {
   let relativePath = pathname === "/" ? "index.html" : pathname.slice(1);
   relativePath = relativePath.replaceAll("\\", "/");
@@ -135,6 +188,7 @@ async function serveStaticAsset(pathname, response) {
 
 export function createApp({ dataFile = defaultDataFile } = {}) {
   const store = createStore({ dataFile });
+  const presence = createPresenceTracker();
 
   const server = createServer(async (request, response) => {
     try {
@@ -285,8 +339,105 @@ export function createApp({ dataFile = defaultDataFile } = {}) {
               userId,
               parts[2],
               assertString(body.email, "A collaborator email is required."),
+              normalizeSharePermission(body.permission),
             ),
           );
+          return;
+        }
+
+        if (
+          parts.length === 5 &&
+          parts[1] === "documents" &&
+          parts[3] === "shares" &&
+          request.method === "PATCH"
+        ) {
+          const body = await readJsonBody(request);
+          json(
+            response,
+            200,
+            await store.updateSharePermission(
+              userId,
+              parts[2],
+              parts[4],
+              normalizeSharePermission(body.permission),
+            ),
+          );
+          return;
+        }
+
+        if (
+          parts.length === 4 &&
+          parts[1] === "documents" &&
+          parts[3] === "comments" &&
+          request.method === "POST"
+        ) {
+          const body = await readJsonBody(request);
+          json(
+            response,
+            201,
+            await store.addComment(userId, parts[2], {
+              body: assertString(body.body, "Comment text is required."),
+              selectedText:
+                typeof body.selectedText === "string" ? body.selectedText : "",
+            }),
+          );
+          return;
+        }
+
+        if (
+          parts.length === 5 &&
+          parts[1] === "documents" &&
+          parts[3] === "comments" &&
+          request.method === "PATCH"
+        ) {
+          const body = await readJsonBody(request);
+          json(
+            response,
+            200,
+            await store.updateCommentStatus(
+              userId,
+              parts[2],
+              parts[4],
+              assertString(body.status, "Comment status is required."),
+            ),
+          );
+          return;
+        }
+
+        if (
+          parts.length === 6 &&
+          parts[1] === "documents" &&
+          parts[3] === "versions" &&
+          parts[5] === "restore" &&
+          request.method === "POST"
+        ) {
+          json(
+            response,
+            200,
+            await store.restoreVersion(userId, parts[2], parts[4]),
+          );
+          return;
+        }
+
+        if (
+          parts.length === 4 &&
+          parts[1] === "documents" &&
+          parts[3] === "presence" &&
+          request.method === "POST"
+        ) {
+          const body = await readJsonBody(request);
+          const document = await store.getDocumentForUser(userId, parts[2]);
+          const { users } = await store.getUsers();
+          const user = users.find((candidate) => candidate.id === userId);
+
+          json(response, 200, {
+            activeUsers: presence.update(
+              document.id,
+              userId,
+              user?.name ?? "Unknown user",
+              normalizePresenceActivity(body.activity),
+            ),
+          });
           return;
         }
 

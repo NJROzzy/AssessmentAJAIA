@@ -5,11 +5,15 @@ import { fileToImportedDocument } from "./lib/importers";
 import { RichTextEditor, type RichTextEditorHandle } from "./components/RichTextEditor";
 import type {
   AttachmentRecord,
+  CommentRecord,
   DocumentDetail,
   DocumentGroups,
   DocumentLayoutMode,
   DocumentSummary,
+  PresenceRecord,
+  SharePermission,
   User,
+  VersionRecord,
 } from "./types";
 
 const ACTIVE_USER_STORAGE_KEY = "ajaia_active_demo_user";
@@ -156,6 +160,139 @@ function sortUserEmails(users: User[], currentUserId: string, document: Document
     .sort((left, right) => left.localeCompare(right));
 }
 
+function formatPresenceLabel(activity: "viewing" | "editing") {
+  return activity === "editing" ? "editing now" : "viewing now";
+}
+
+function downloadBlob(filename: string, content: BlobPart, type: string) {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+function markdownFromHtml(html: string) {
+  const parser = new DOMParser();
+  const document = parser.parseFromString(html, "text/html");
+
+  function inline(node: ChildNode): string {
+    if (node.nodeType === Node.TEXT_NODE) {
+      return node.textContent ?? "";
+    }
+
+    if (node.nodeType !== Node.ELEMENT_NODE) {
+      return "";
+    }
+
+    const element = node as HTMLElement;
+    const text = Array.from(element.childNodes).map(inline).join("");
+
+    switch (element.tagName.toLowerCase()) {
+      case "strong":
+      case "b":
+        return `**${text}**`;
+      case "em":
+      case "i":
+        return `*${text}*`;
+      case "code":
+        return `\`${text}\``;
+      case "a":
+        return `[${text}](${element.getAttribute("href") ?? "#"})`;
+      case "br":
+        return "  \n";
+      default:
+        return text;
+    }
+  }
+
+  function block(node: ChildNode, depth = 0): string {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const text = (node.textContent ?? "").trim();
+      return text ? `${text}\n\n` : "";
+    }
+
+    if (node.nodeType !== Node.ELEMENT_NODE) {
+      return "";
+    }
+
+    const element = node as HTMLElement;
+    const tag = element.tagName.toLowerCase();
+    const children = Array.from(element.childNodes);
+    const inlineText = children.map(inline).join("").trim();
+
+    switch (tag) {
+      case "h1":
+        return `# ${inlineText}\n\n`;
+      case "h2":
+        return `## ${inlineText}\n\n`;
+      case "h3":
+        return `### ${inlineText}\n\n`;
+      case "p":
+        return `${children.map(inline).join("").trim()}\n\n`;
+      case "blockquote":
+        return `${inlineText
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => `> ${line}`)
+          .join("\n")}\n\n`;
+      case "ul":
+        return children
+          .filter((child) => child.nodeType === Node.ELEMENT_NODE)
+          .map((child) => `${"  ".repeat(depth)}- ${inline(child).trim()}\n`)
+          .join("") + "\n";
+      case "ol":
+        return children
+          .filter((child) => child.nodeType === Node.ELEMENT_NODE)
+          .map((child, index) => `${"  ".repeat(depth)}${index + 1}. ${inline(child).trim()}\n`)
+          .join("") + "\n";
+      case "pre":
+        return `\`\`\`\n${element.textContent?.trim() ?? ""}\n\`\`\`\n\n`;
+      case "hr":
+        return "---\n\n";
+      default:
+        return children.map((child) => block(child, depth)).join("");
+    }
+  }
+
+  return Array.from(document.body.childNodes)
+    .map((node) => block(node))
+    .join("")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function printDocument(title: string, html: string) {
+  const printWindow = window.open("", "_blank", "noopener,noreferrer,width=960,height=720");
+
+  if (!printWindow) {
+    throw new Error("Your browser blocked the print window.");
+  }
+
+  printWindow.document.write(`<!doctype html>
+<html>
+  <head>
+    <title>${escapeHtmlText(title || "Untitled document")}</title>
+    <style>
+      body { font-family: Georgia, serif; padding: 40px; color: #241c11; line-height: 1.7; }
+      h1, h2, h3 { line-height: 1.2; }
+      blockquote { margin: 24px 0; padding-left: 16px; border-left: 4px solid #9db8bd; color: #4b4438; }
+      hr { border: none; border-top: 1px solid #d7d2ca; margin: 32px 0; }
+      img { max-width: 100%; }
+    </style>
+  </head>
+  <body>
+    <h1>${escapeHtmlText(title || "Untitled document")}</h1>
+    ${html}
+  </body>
+</html>`);
+  printWindow.document.close();
+  printWindow.focus();
+  printWindow.print();
+}
+
 function App() {
   const [users, setUsers] = useState<User[]>([]);
   const [currentUserId, setCurrentUserId] = useState("");
@@ -177,6 +314,14 @@ function App() {
   const [attachmentLoading, setAttachmentLoading] = useState(false);
   const [attachmentActionLoadingId, setAttachmentActionLoadingId] = useState<string | null>(null);
   const [shareLoading, setShareLoading] = useState(false);
+  const [sharePermission, setSharePermission] = useState<SharePermission>("editor");
+  const [sharePermissionLoadingId, setSharePermissionLoadingId] = useState<string | null>(null);
+  const [activeUsers, setActiveUsers] = useState<PresenceRecord[]>([]);
+  const [commentDraft, setCommentDraft] = useState("");
+  const [commentSelection, setCommentSelection] = useState("");
+  const [commentLoading, setCommentLoading] = useState(false);
+  const [commentActionLoadingId, setCommentActionLoadingId] = useState<string | null>(null);
+  const [versionActionLoadingId, setVersionActionLoadingId] = useState<string | null>(null);
   const [saveState, setSaveState] = useState<SaveState>("idle");
   const [shareEmail, setShareEmail] = useState("");
   const [notice, setNotice] = useState<Notice>(null);
@@ -192,6 +337,23 @@ function App() {
     layoutMode: "standard" as DocumentLayoutMode,
     attachmentSectionTitle: DEFAULT_ATTACHMENT_SECTION_TITLE,
   });
+  const activeDocumentId = activeDocument?.id ?? null;
+  const activeDocumentCanEdit = activeDocument?.canEdit ?? false;
+
+  function applyDocumentDetailState(document: DocumentDetail) {
+    setActiveDocument(document);
+    setDraftTitle(document.title);
+    setDraftContent(document.contentHtml);
+    setLayoutMode(document.layoutMode);
+    setAttachmentSectionTitle(document.attachmentSectionTitle);
+    lastSavedRef.current = {
+      id: document.id,
+      title: document.title,
+      contentHtml: document.contentHtml,
+      layoutMode: document.layoutMode,
+      attachmentSectionTitle: document.attachmentSectionTitle,
+    };
+  }
 
   useEffect(() => {
     activeDocumentIdRef.current = activeDocument?.id ?? null;
@@ -246,7 +408,7 @@ function App() {
   }, [currentUserId]);
 
   useEffect(() => {
-    if (!activeDocument) {
+    if (!activeDocument || !activeDocument.canEdit) {
       return;
     }
 
@@ -307,6 +469,41 @@ function App() {
     };
   }, [draftContent, draftTitle, layoutMode, attachmentSectionTitle, activeDocument]);
 
+  useEffect(() => {
+    if (!activeDocumentId || !currentUserId) {
+      setActiveUsers([]);
+      return;
+    }
+
+    const documentId = activeDocumentId;
+    const activity = activeDocumentCanEdit ? "editing" : "viewing";
+    let cancelled = false;
+
+    async function heartbeat() {
+      try {
+        const response = await api.heartbeatPresence(documentId, { activity });
+
+        if (!cancelled && activeDocumentIdRef.current === documentId) {
+          setActiveUsers(response.activeUsers);
+        }
+      } catch {
+        if (!cancelled) {
+          setActiveUsers([]);
+        }
+      }
+    }
+
+    void heartbeat();
+    const intervalId = window.setInterval(() => {
+      void heartbeat();
+    }, 10_000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [activeDocumentCanEdit, activeDocumentId, currentUserId]);
+
   async function refreshWorkspace(preferredDocumentId?: string) {
     setWorkspaceLoading(true);
     setNotice(null);
@@ -333,6 +530,9 @@ function App() {
         setDraftContent(DEFAULT_DOCUMENT_HTML);
         setLayoutMode("standard");
         setAttachmentSectionTitle(DEFAULT_ATTACHMENT_SECTION_TITLE);
+        setCommentDraft("");
+        setCommentSelection("");
+        setActiveUsers([]);
         lastSavedRef.current = {
           id: "",
           title: "",
@@ -367,19 +567,11 @@ function App() {
 
     try {
       const response = await api.getDocument(documentId);
-      setActiveDocument(response);
-      setDraftTitle(response.title);
-      setDraftContent(response.contentHtml);
-      setLayoutMode(response.layoutMode);
-      setAttachmentSectionTitle(response.attachmentSectionTitle);
+      applyDocumentDetailState(response);
       setShareEmail("");
-      lastSavedRef.current = {
-        id: response.id,
-        title: response.title,
-        contentHtml: response.contentHtml,
-        layoutMode: response.layoutMode,
-        attachmentSectionTitle: response.attachmentSectionTitle,
-      };
+      setSharePermission("editor");
+      setCommentDraft("");
+      setCommentSelection("");
       setSaveState("saved");
     } catch (error) {
       setNotice({
@@ -482,7 +674,7 @@ function App() {
   }
 
   async function handleAttachmentFile(file: File) {
-    if (!activeDocument) {
+    if (!activeDocument || !activeDocument.canEdit) {
       return;
     }
 
@@ -516,7 +708,7 @@ function App() {
         sizeBytes: file.size,
       });
 
-      setActiveDocument(updated);
+      applyDocumentDetailState(updated);
       syncSummary(updated);
       setSaveState("saved");
       setNotice({
@@ -540,7 +732,7 @@ function App() {
   }
 
   async function handleShare() {
-    if (!activeDocument || !shareEmail.trim()) {
+    if (!activeDocument || !shareEmail.trim() || !activeDocument.canManageAccess) {
       return;
     }
 
@@ -550,14 +742,16 @@ function App() {
     try {
       const updated = await api.shareDocument(activeDocument.id, {
         email: shareEmail.trim(),
+        permission: sharePermission,
       });
 
-      setActiveDocument(updated);
+      applyDocumentDetailState(updated);
       syncSummary(updated);
       setShareEmail("");
+      setSharePermission("editor");
       setNotice({
         tone: "success",
-        text: `Access granted to ${shareEmail.trim()}.`,
+        text: `Access granted to ${shareEmail.trim()} as ${sharePermission}.`,
       });
     } catch (error) {
       setNotice({
@@ -572,8 +766,40 @@ function App() {
     }
   }
 
+  async function handleUpdateSharePermission(shareId: string, permission: SharePermission) {
+    if (!activeDocument || !activeDocument.canManageAccess) {
+      return;
+    }
+
+    setSharePermissionLoadingId(shareId);
+    setNotice(null);
+
+    try {
+      const updated = await api.updateSharePermission(activeDocument.id, shareId, {
+        permission,
+      });
+
+      applyDocumentDetailState(updated);
+      syncSummary(updated);
+      setNotice({
+        tone: "success",
+        text: `Access updated to ${permission}.`,
+      });
+    } catch (error) {
+      setNotice({
+        tone: "error",
+        text:
+          error instanceof ApiError
+            ? error.message
+            : "We could not update that permission.",
+      });
+    } finally {
+      setSharePermissionLoadingId(null);
+    }
+  }
+
   async function handleRenameAttachment(attachmentId: string, label: string) {
-    if (!activeDocument) {
+    if (!activeDocument || !activeDocument.canEdit) {
       return;
     }
 
@@ -597,7 +823,7 @@ function App() {
         nextName,
       );
 
-      setActiveDocument({
+      applyDocumentDetailState({
         ...updated,
         contentHtml: nextDraftContent,
       });
@@ -622,7 +848,7 @@ function App() {
   }
 
   async function handleDeleteAttachment(attachmentId: string) {
-    if (!activeDocument) {
+    if (!activeDocument || !activeDocument.canEdit) {
       return;
     }
 
@@ -632,7 +858,7 @@ function App() {
     try {
       const updated = await api.deleteAttachment(activeDocument.id, attachmentId);
 
-      setActiveDocument(updated);
+      applyDocumentDetailState(updated);
       syncSummary(updated);
       setSaveState("saved");
       setNotice({
@@ -652,7 +878,131 @@ function App() {
     }
   }
 
+  function handleCaptureCommentSelection() {
+    if (!activeDocument?.canEdit) {
+      return;
+    }
+
+    const selectedText = editorRef.current?.getSelectedText().trim() ?? "";
+
+    if (!selectedText) {
+      setNotice({
+        tone: "error",
+        text: "Select some text in the document before adding a comment.",
+      });
+      return;
+    }
+
+    setCommentSelection(selectedText);
+    setCommentDraft("");
+    setNotice(null);
+  }
+
+  async function handleAddComment() {
+    if (!activeDocument || !activeDocument.canEdit || !commentDraft.trim()) {
+      return;
+    }
+
+    setCommentLoading(true);
+    setNotice(null);
+
+    try {
+      const updated = await api.addComment(activeDocument.id, {
+        body: commentDraft.trim(),
+        selectedText: commentSelection,
+      });
+
+      applyDocumentDetailState(updated);
+      syncSummary(updated);
+      setCommentDraft("");
+      setCommentSelection("");
+      setNotice({
+        tone: "success",
+        text: "Comment added.",
+      });
+    } catch (error) {
+      setNotice({
+        tone: "error",
+        text:
+          error instanceof ApiError
+            ? error.message
+            : "We could not add that comment.",
+      });
+    } finally {
+      setCommentLoading(false);
+    }
+  }
+
+  async function handleUpdateCommentStatus(
+    commentId: string,
+    status: "open" | "resolved",
+  ) {
+    if (!activeDocument || !activeDocument.canEdit) {
+      return;
+    }
+
+    setCommentActionLoadingId(commentId);
+    setNotice(null);
+
+    try {
+      const updated = await api.updateCommentStatus(activeDocument.id, commentId, {
+        status,
+      });
+
+      applyDocumentDetailState(updated);
+      syncSummary(updated);
+      setNotice({
+        tone: "success",
+        text: status === "resolved" ? "Comment resolved." : "Comment reopened.",
+      });
+    } catch (error) {
+      setNotice({
+        tone: "error",
+        text:
+          error instanceof ApiError
+            ? error.message
+            : "We could not update that comment.",
+      });
+    } finally {
+      setCommentActionLoadingId(null);
+    }
+  }
+
+  async function handleRestoreVersion(versionId: string) {
+    if (!activeDocument || !activeDocument.canEdit) {
+      return;
+    }
+
+    setVersionActionLoadingId(versionId);
+    setNotice(null);
+
+    try {
+      const updated = await api.restoreVersion(activeDocument.id, versionId);
+
+      applyDocumentDetailState(updated);
+      syncSummary(updated);
+      setNotice({
+        tone: "success",
+        text: "Version restored.",
+      });
+    } catch (error) {
+      setNotice({
+        tone: "error",
+        text:
+          error instanceof ApiError
+            ? error.message
+            : "We could not restore that version.",
+      });
+    } finally {
+      setVersionActionLoadingId(null);
+    }
+  }
+
   function handleCiteAttachment(attachment: AttachmentRecord) {
+    if (!activeDocument?.canEdit) {
+      return;
+    }
+
     const photoName = attachmentDisplayName(attachment);
     editorRef.current?.insertAttachmentCitation(photoName);
     setNotice({
@@ -661,8 +1011,38 @@ function App() {
     });
   }
 
+  function handleExportMarkdown() {
+    if (!activeDocument) {
+      return;
+    }
+
+    const markdown = markdownFromHtml(draftContent);
+    const safeName = (draftTitle.trim() || "untitled-document")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+
+    downloadBlob(`${safeName || "untitled-document"}.md`, markdown, "text/markdown;charset=utf-8");
+  }
+
+  function handleExportPdf() {
+    if (!activeDocument) {
+      return;
+    }
+
+    try {
+      printDocument(draftTitle, draftContent);
+    } catch (error) {
+      setNotice({
+        tone: "error",
+        text: error instanceof Error ? error.message : "We could not open the print dialog.",
+      });
+    }
+  }
+
   const currentUser = users.find((user) => user.id === currentUserId) ?? null;
   const shareCandidates = sortUserEmails(users, currentUserId, activeDocument);
+  const canEdit = activeDocument?.canEdit ?? false;
 
   return (
     <div className="app-shell">
@@ -687,6 +1067,24 @@ function App() {
             disabled={importLoading}
           >
             {importLoading ? "Importing..." : "Import .txt / .md"}
+          </button>
+
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={handleExportMarkdown}
+            disabled={!activeDocument}
+          >
+            Export .md
+          </button>
+
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={handleExportPdf}
+            disabled={!activeDocument}
+          >
+            Export PDF
           </button>
 
           <button
@@ -794,12 +1192,14 @@ function App() {
                     value={draftTitle}
                     onChange={(event) => setDraftTitle(event.target.value)}
                     placeholder="Untitled document"
+                    disabled={!canEdit}
                   />
                   <div className="layout-switcher">
                     <button
                       type="button"
                       className={`layout-switcher-button ${layoutMode === "standard" ? "layout-switcher-button-active" : ""}`}
                       onClick={() => setLayoutMode("standard")}
+                      disabled={!canEdit}
                     >
                       1 column
                     </button>
@@ -807,6 +1207,7 @@ function App() {
                       type="button"
                       className={`layout-switcher-button ${layoutMode === "two-column" ? "layout-switcher-button-active" : ""}`}
                       onClick={() => setLayoutMode("two-column")}
+                      disabled={!canEdit}
                     >
                       2 columns
                     </button>
@@ -817,12 +1218,19 @@ function App() {
                   <span>{summaryBadge(activeDocument)}</span>
                   <span>Updated {formatTimestamp(activeDocument.updatedAt)}</span>
                   <span>{attachmentCountLabel(activeDocument.attachmentCount)}</span>
+                  <span>{canEdit ? "Editor access" : "Viewer access"}</span>
                   <span>{layoutMode === "two-column" ? "Two-column layout" : "Standard layout"}</span>
                   {activeDocument.sourceFileName ? (
                     <span>Imported from {activeDocument.sourceFileName}</span>
                   ) : (
                     <span>Native draft</span>
                   )}
+                  <span>
+                    Active now:{" "}
+                    {activeUsers.length > 0
+                      ? activeUsers.map((user) => `${user.userName} (${formatPresenceLabel(user.activity)})`).join(", ")
+                      : "No one else in the doc"}
+                  </span>
                 </div>
               </section>
 
@@ -832,6 +1240,7 @@ function App() {
                 title={draftTitle}
                 value={draftContent}
                 layoutMode={layoutMode}
+                editable={canEdit}
                 loading={documentLoading}
                 onChange={setDraftContent}
                 onLayoutChange={setLayoutMode}
@@ -844,12 +1253,41 @@ function App() {
                 attachments={activeDocument.attachments}
                 loading={attachmentLoading}
                 actionLoadingId={attachmentActionLoadingId}
-                canUpload={!documentLoading}
+                canEdit={canEdit}
+                canUpload={!documentLoading && canEdit}
                 onUpload={() => attachmentInputRef.current?.click()}
                 onRename={(attachmentId, label) => void handleRenameAttachment(attachmentId, label)}
                 onDelete={(attachmentId) => void handleDeleteAttachment(attachmentId)}
                 onCite={handleCiteAttachment}
               />
+
+              <section className="feature-grid">
+                <CommentsPanel
+                  comments={activeDocument.comments}
+                  canEdit={canEdit}
+                  commentDraft={commentDraft}
+                  commentSelection={commentSelection}
+                  loading={commentLoading}
+                  actionLoadingId={commentActionLoadingId}
+                  onCaptureSelection={handleCaptureCommentSelection}
+                  onDraftChange={setCommentDraft}
+                  onCancel={() => {
+                    setCommentDraft("");
+                    setCommentSelection("");
+                  }}
+                  onSubmit={() => void handleAddComment()}
+                  onStatusChange={(commentId, status) =>
+                    void handleUpdateCommentStatus(commentId, status)
+                  }
+                />
+
+                <VersionHistoryPanel
+                  versions={activeDocument.versions}
+                  canEdit={canEdit}
+                  actionLoadingId={versionActionLoadingId}
+                  onRestore={(versionId) => void handleRestoreVersion(versionId)}
+                />
+              </section>
             </>
           ) : (
             <section className="empty-state-card">
@@ -883,12 +1321,36 @@ function App() {
                   <dd>
                     {activeDocument.access === "owned"
                       ? "You own this document"
-                      : "You can edit this shared draft"}
+                      : activeDocument.canEdit
+                        ? "You can edit this shared draft"
+                        : "You can view this shared draft"}
                   </dd>
                 </div>
               </dl>
 
-              {activeDocument.access === "owned" ? (
+              <div className="share-list">
+                <h3>Active now</h3>
+                {activeUsers.length > 0 ? (
+                  <ul>
+                    {activeUsers.map((user) => (
+                      <li key={user.userId} className="share-person-row">
+                        <div className="avatar-pill muted-avatar">
+                          <span>{initialsFor(user.userName)}</span>
+                        </div>
+                        <div>
+                          <p>{user.userName}</p>
+                          <p className="share-email">{formatPresenceLabel(user.activity)}</p>
+                        </div>
+                        <span className="share-role">{formatTimestamp(user.lastSeen)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="sidebar-help">No live viewers right now.</p>
+                )}
+              </div>
+
+              {activeDocument.canManageAccess ? (
                 <div className="share-form">
                   <label className="form-label" htmlFor="share-email">
                     Grant access by email
@@ -902,6 +1364,18 @@ function App() {
                     value={shareEmail}
                     onChange={(event) => setShareEmail(event.target.value)}
                   />
+                  <label className="form-label" htmlFor="share-permission">
+                    Permission
+                  </label>
+                  <select
+                    id="share-permission"
+                    className="text-input"
+                    value={sharePermission}
+                    onChange={(event) => setSharePermission(event.target.value as SharePermission)}
+                  >
+                    <option value="editor">Editor</option>
+                    <option value="viewer">Viewer</option>
+                  </select>
                   <datalist id="share-candidates">
                     {shareCandidates.map((email) => (
                       <option key={email} value={email} />
@@ -939,7 +1413,24 @@ function App() {
                           <p>{share.userName}</p>
                           <p className="share-email">{share.userEmail}</p>
                         </div>
-                        <span className="share-role">{share.permission}</span>
+                        {activeDocument.canManageAccess ? (
+                          <select
+                            className="share-role-select"
+                            value={share.permission}
+                            disabled={sharePermissionLoadingId === share.id}
+                            onChange={(event) =>
+                              void handleUpdateSharePermission(
+                                share.id,
+                                event.target.value as SharePermission,
+                              )
+                            }
+                          >
+                            <option value="editor">editor</option>
+                            <option value="viewer">viewer</option>
+                          </select>
+                        ) : (
+                          <span className="share-role">{share.permission}</span>
+                        )}
                       </li>
                     ))}
                   </ul>
@@ -1029,6 +1520,7 @@ function AttachmentSection({
   attachments,
   loading,
   actionLoadingId,
+  canEdit,
   canUpload,
   onUpload,
   onRename,
@@ -1040,6 +1532,7 @@ function AttachmentSection({
   attachments: AttachmentRecord[];
   loading: boolean;
   actionLoadingId: string | null;
+  canEdit: boolean;
   canUpload: boolean;
   onUpload: () => void;
   onRename: (attachmentId: string, label: string) => void;
@@ -1116,13 +1609,15 @@ function AttachmentSection({
           ) : (
             <div className="attachment-heading-row">
               <h2 className="attachment-section-title">{sectionTitle}</h2>
-              <button
-                type="button"
-                className="attachment-action-button"
-                onClick={() => setEditingSectionTitle(true)}
-              >
-                Rename section
-              </button>
+              {canEdit ? (
+                <button
+                  type="button"
+                  className="attachment-action-button"
+                  onClick={() => setEditingSectionTitle(true)}
+                >
+                  Rename section
+                </button>
+              ) : null}
             </div>
           )}
         </div>
@@ -1213,26 +1708,31 @@ function AttachmentSection({
                         <button
                           type="button"
                           className="attachment-action-button"
+                          disabled={!canEdit}
                           onClick={() => onCite(attachment)}
                         >
                           Cite
                         </button>
-                        <button
-                          type="button"
-                          className="attachment-action-button"
-                          disabled={actionLoadingId === attachment.id}
-                          onClick={() => beginAttachmentRename(attachment)}
-                        >
-                          Rename photo
-                        </button>
-                        <button
-                          type="button"
-                          className="attachment-action-button attachment-action-danger"
-                          disabled={actionLoadingId === attachment.id}
-                          onClick={() => onDelete(attachment.id)}
-                        >
-                          Delete
-                        </button>
+                        {canEdit ? (
+                          <>
+                            <button
+                              type="button"
+                              className="attachment-action-button"
+                              disabled={actionLoadingId === attachment.id}
+                              onClick={() => beginAttachmentRename(attachment)}
+                            >
+                              Rename photo
+                            </button>
+                            <button
+                              type="button"
+                              className="attachment-action-button attachment-action-danger"
+                              disabled={actionLoadingId === attachment.id}
+                              onClick={() => onDelete(attachment.id)}
+                            >
+                              Delete
+                            </button>
+                          </>
+                        ) : null}
                       </div>
                     </>
                   )}
@@ -1240,6 +1740,162 @@ function AttachmentSection({
               </article>
             );
           })}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function CommentsPanel({
+  comments,
+  canEdit,
+  commentDraft,
+  commentSelection,
+  loading,
+  actionLoadingId,
+  onCaptureSelection,
+  onDraftChange,
+  onCancel,
+  onSubmit,
+  onStatusChange,
+}: {
+  comments: CommentRecord[];
+  canEdit: boolean;
+  commentDraft: string;
+  commentSelection: string;
+  loading: boolean;
+  actionLoadingId: string | null;
+  onCaptureSelection: () => void;
+  onDraftChange: (nextValue: string) => void;
+  onCancel: () => void;
+  onSubmit: () => void;
+  onStatusChange: (commentId: string, status: "open" | "resolved") => void;
+}) {
+  return (
+    <section className="feature-card">
+      <div className="feature-card-header">
+        <div>
+          <p className="section-kicker">Comments</p>
+          <h3>Discussion</h3>
+        </div>
+        {canEdit ? (
+          <button type="button" className="secondary-button" onClick={onCaptureSelection}>
+            Comment on selection
+          </button>
+        ) : null}
+      </div>
+
+      {commentSelection ? (
+        <div className="comment-composer">
+          <p className="comment-selection-quote">“{commentSelection}”</p>
+          <textarea
+            className="text-input comment-textarea"
+            value={commentDraft}
+            onChange={(event) => onDraftChange(event.target.value)}
+            placeholder="Leave context, a question, or a suggested change."
+          />
+          <div className="attachment-actions">
+            <button
+              type="button"
+              className="primary-button"
+              disabled={!commentDraft.trim() || loading}
+              onClick={onSubmit}
+            >
+              {loading ? "Saving..." : "Add comment"}
+            </button>
+            <button type="button" className="secondary-button" onClick={onCancel}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {comments.length === 0 ? (
+        <p className="sidebar-help">No comments yet.</p>
+      ) : (
+        <div className="comment-list">
+          {comments.map((comment) => (
+            <article key={comment.id} className="comment-item">
+              <div className="comment-item-header">
+                <strong>{comment.authorName}</strong>
+                <span className={`comment-status comment-status-${comment.status}`}>
+                  {comment.status}
+                </span>
+              </div>
+              <p className="comment-selection-quote">“{comment.selectedText}”</p>
+              <p>{comment.body}</p>
+              <div className="comment-item-footer">
+                <span>{formatTimestamp(comment.createdAt)}</span>
+                {canEdit ? (
+                  <button
+                    type="button"
+                    className="attachment-action-button"
+                    disabled={actionLoadingId === comment.id}
+                    onClick={() =>
+                      onStatusChange(
+                        comment.id,
+                        comment.status === "open" ? "resolved" : "open",
+                      )
+                    }
+                  >
+                    {comment.status === "open" ? "Resolve" : "Reopen"}
+                  </button>
+                ) : null}
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function VersionHistoryPanel({
+  versions,
+  canEdit,
+  actionLoadingId,
+  onRestore,
+}: {
+  versions: VersionRecord[];
+  canEdit: boolean;
+  actionLoadingId: string | null;
+  onRestore: (versionId: string) => void;
+}) {
+  return (
+    <section className="feature-card">
+      <div className="feature-card-header">
+        <div>
+          <p className="section-kicker">Version history</p>
+          <h3>Saved states</h3>
+        </div>
+      </div>
+
+      {versions.length === 0 ? (
+        <p className="sidebar-help">Versions appear as the document evolves.</p>
+      ) : (
+        <div className="version-list">
+          {versions.map((version) => (
+            <article key={version.id} className="version-item">
+              <div className="version-item-header">
+                <strong>{version.reason}</strong>
+                {canEdit ? (
+                  <button
+                    type="button"
+                    className="attachment-action-button"
+                    disabled={actionLoadingId === version.id}
+                    onClick={() => onRestore(version.id)}
+                  >
+                    Restore
+                  </button>
+                ) : null}
+              </div>
+              <p>{version.summary}</p>
+              <div className="comment-item-footer">
+                <span>{version.createdByName}</span>
+                <span>{formatTimestamp(version.createdAt)}</span>
+              </div>
+            </article>
+          ))}
         </div>
       )}
     </section>

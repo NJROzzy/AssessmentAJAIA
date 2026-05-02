@@ -151,19 +151,52 @@ function baseAttachmentLabel(fileName) {
   return trimmed.slice(0, 140);
 }
 
+function normalizeSharePermission(value) {
+  return value === "viewer" ? "viewer" : "editor";
+}
+
+function normalizeCommentBody(value) {
+  if (typeof value !== "string") {
+    throw new StoreError("Comment text is required.", 400);
+  }
+
+  const trimmed = value.trim();
+
+  if (!trimmed) {
+    throw new StoreError("Comment text is required.", 400);
+  }
+
+  return trimmed.slice(0, 600);
+}
+
+function normalizeSelectedText(value) {
+  if (typeof value !== "string") {
+    return "General note";
+  }
+
+  const trimmed = value.trim();
+  return (trimmed || "General note").slice(0, 240);
+}
+
+function normalizeCommentStatus(value) {
+  return value === "resolved" ? "resolved" : "open";
+}
+
 function makeInitialState() {
   return {
-    version: 2,
+    version: 3,
     users: clone(SEED_USERS),
     documents: clone(SEED_DOCS),
     shares: clone(SEED_SHARES),
     attachments: [],
+    comments: [],
+    versions: [],
   };
 }
 
 function normalizeState(raw) {
   const state = {
-    version: 2,
+    version: 3,
     users: Array.isArray(raw?.users) && raw.users.length > 0 ? raw.users : clone(SEED_USERS),
     documents:
       Array.isArray(raw?.documents) && raw.documents.length > 0
@@ -171,6 +204,8 @@ function normalizeState(raw) {
         : clone(SEED_DOCS),
     shares: Array.isArray(raw?.shares) ? raw.shares : clone(SEED_SHARES),
     attachments: Array.isArray(raw?.attachments) ? raw.attachments : [],
+    comments: Array.isArray(raw?.comments) ? raw.comments : [],
+    versions: Array.isArray(raw?.versions) ? raw.versions : [],
   };
 
   for (const user of SEED_USERS) {
@@ -178,6 +213,11 @@ function normalizeState(raw) {
       state.users.push(user);
     }
   }
+
+  state.shares = state.shares.map((share) => ({
+    ...share,
+    permission: normalizeSharePermission(share.permission),
+  }));
 
   state.attachments = state.attachments.map((attachment) => {
     const normalizedName = normalizeAttachmentLabel(
@@ -192,11 +232,93 @@ function normalizeState(raw) {
     };
   });
 
+  state.comments = state.comments.map((comment) => ({
+    ...comment,
+    status: comment.status === "resolved" ? "resolved" : "open",
+  }));
+
   return state;
 }
 
 function attachmentsForDocument(state, documentId) {
   return state.attachments.filter((attachment) => attachment.documentId === documentId);
+}
+
+function commentsForDocument(state, documentId) {
+  return state.comments.filter((comment) => comment.documentId === documentId);
+}
+
+function versionsForDocument(state, documentId) {
+  return state.versions.filter((version) => version.documentId === documentId);
+}
+
+function getDocumentRole(state, document, userId) {
+  if (document.ownerId === userId) {
+    return "owner";
+  }
+
+  const share = state.shares.find(
+    (item) => item.documentId === document.id && item.userId === userId,
+  );
+
+  if (!share) {
+    throw new StoreError("You do not have access to that document.", 403);
+  }
+
+  return normalizeSharePermission(share.permission);
+}
+
+function assertCanEdit(role) {
+  if (role === "viewer") {
+    throw new StoreError("You have view-only access to that document.", 403);
+  }
+}
+
+function createVersionSummary(document) {
+  return stripHtml(document.contentHtml).slice(0, 140) || "Empty document";
+}
+
+function recordVersion(state, document, userId, reason) {
+  const lastVersion = [...state.versions]
+    .filter((version) => version.documentId === document.id)
+    .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+    .at(-1);
+
+  if (
+    lastVersion &&
+    lastVersion.title === document.title &&
+    lastVersion.contentHtml === document.contentHtml &&
+    lastVersion.layoutMode === (document.layoutMode ?? "standard") &&
+    lastVersion.attachmentSectionTitle ===
+      (document.attachmentSectionTitle ?? DEFAULT_ATTACHMENT_SECTION_TITLE)
+  ) {
+    return;
+  }
+
+  state.versions.push({
+    id: crypto.randomUUID(),
+    documentId: document.id,
+    title: document.title,
+    contentHtml: document.contentHtml,
+    layoutMode: document.layoutMode ?? "standard",
+    attachmentSectionTitle:
+      document.attachmentSectionTitle ?? DEFAULT_ATTACHMENT_SECTION_TITLE,
+    createdAt: document.updatedAt ?? nowIsoString(),
+    createdById: userId,
+    reason,
+    summary: createVersionSummary(document),
+  });
+
+  const documentVersions = state.versions
+    .filter((version) => version.documentId === document.id)
+    .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+
+  const overflow = documentVersions.length - 20;
+
+  if (overflow > 0) {
+    const removalIds = new Set(documentVersions.slice(0, overflow).map((version) => version.id));
+    state.versions = state.versions.filter((version) => !removalIds.has(version.id));
+  }
 }
 
 function toSummary(state, document, currentUserId) {
@@ -219,6 +341,7 @@ function toSummary(state, document, currentUserId) {
 }
 
 function toDetail(state, document, currentUserId) {
+  const role = getDocumentRole(state, document, currentUserId);
   const summary = toSummary(state, document, currentUserId);
   const shares = state.shares
     .filter((share) => share.documentId === document.id)
@@ -254,14 +377,50 @@ function toDetail(state, document, currentUserId) {
       };
     })
     .sort((left, right) => right.uploadedAt.localeCompare(left.uploadedAt));
+  const comments = commentsForDocument(state, document.id)
+    .map((comment) => {
+      const author = state.users.find((candidate) => candidate.id === comment.authorId);
+      return {
+        id: comment.id,
+        body: comment.body,
+        selectedText: comment.selectedText,
+        status: normalizeCommentStatus(comment.status),
+        createdAt: comment.createdAt,
+        authorId: comment.authorId,
+        authorName: author?.name ?? "Unknown user",
+      };
+    })
+    .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+  const versions = versionsForDocument(state, document.id)
+    .map((version) => {
+      const author = state.users.find((candidate) => candidate.id === version.createdById);
+      return {
+        id: version.id,
+        title: version.title,
+        contentHtml: version.contentHtml,
+        layoutMode: version.layoutMode ?? "standard",
+        attachmentSectionTitle:
+          version.attachmentSectionTitle ?? DEFAULT_ATTACHMENT_SECTION_TITLE,
+        createdAt: version.createdAt,
+        createdById: version.createdById,
+        createdByName: author?.name ?? "Unknown user",
+        reason: version.reason ?? "Saved version",
+        summary: version.summary ?? (stripHtml(version.contentHtml).slice(0, 140) || "Empty document"),
+      };
+    })
+    .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
 
   return {
     ...summary,
     contentHtml: document.contentHtml,
     attachmentSectionTitle:
       document.attachmentSectionTitle ?? DEFAULT_ATTACHMENT_SECTION_TITLE,
+    canEdit: role !== "viewer",
+    canManageAccess: role === "owner",
     shares,
     attachments,
+    comments,
+    versions,
   };
 }
 
@@ -338,18 +497,7 @@ function hasDocumentAccess(state, documentId, userId) {
     throw new StoreError("Document not found.", 404);
   }
 
-  if (document.ownerId === userId) {
-    return document;
-  }
-
-  const share = state.shares.find(
-    (item) => item.documentId === documentId && item.userId === userId,
-  );
-
-  if (!share) {
-    throw new StoreError("You do not have access to that document.", 403);
-  }
-
+  getDocumentRole(state, document, userId);
   return document;
 }
 
@@ -464,6 +612,7 @@ export function createStore({ dataFile }) {
         };
 
         state.documents.push(document);
+        recordVersion(state, document, userId, "Created document");
         await persist(state);
 
         return toDetail(state, document, userId);
@@ -474,6 +623,7 @@ export function createStore({ dataFile }) {
       return runExclusive(async () => {
         const state = await loadState();
         const document = hasDocumentAccess(state, documentId, userId);
+        assertCanEdit(getDocumentRole(state, document, userId));
 
         document.title = payload.title.trim() || "Untitled document";
         document.contentHtml = sanitizeHtml(payload.contentHtml);
@@ -483,6 +633,7 @@ export function createStore({ dataFile }) {
         );
         document.updatedAt = nowIsoString();
         document.lastEditedById = userId;
+        recordVersion(state, document, userId, "Edited document");
 
         await persist(state);
 
@@ -490,7 +641,7 @@ export function createStore({ dataFile }) {
       });
     },
 
-    shareDocument(ownerId, documentId, email) {
+    shareDocument(ownerId, documentId, email, permission = "editor") {
       return runExclusive(async () => {
         const state = await loadState();
         const document = state.documents.find((item) => item.id === documentId);
@@ -527,7 +678,7 @@ export function createStore({ dataFile }) {
           id: crypto.randomUUID(),
           documentId,
           userId: user.id,
-          permission: "editor",
+          permission: normalizeSharePermission(permission),
           sharedById: ownerId,
           createdAt: nowIsoString(),
         });
@@ -540,10 +691,40 @@ export function createStore({ dataFile }) {
       });
     },
 
+    updateSharePermission(ownerId, documentId, shareId, permission) {
+      return runExclusive(async () => {
+        const state = await loadState();
+        const document = state.documents.find((item) => item.id === documentId);
+
+        if (!document) {
+          throw new StoreError("Document not found.", 404);
+        }
+
+        if (document.ownerId !== ownerId) {
+          throw new StoreError("Only the document owner can update permissions.", 403);
+        }
+
+        const share = state.shares.find(
+          (item) => item.id === shareId && item.documentId === documentId,
+        );
+
+        if (!share) {
+          throw new StoreError("Share record not found.", 404);
+        }
+
+        share.permission = normalizeSharePermission(permission);
+        document.updatedAt = nowIsoString();
+        await persist(state);
+
+        return toDetail(state, document, ownerId);
+      });
+    },
+
     addAttachment(userId, documentId, payload) {
       return runExclusive(async () => {
         const state = await loadState();
         const document = hasDocumentAccess(state, documentId, userId);
+        assertCanEdit(getDocumentRole(state, document, userId));
         const attachment = validateAttachmentPayload(payload);
 
         state.attachments.push({
@@ -560,6 +741,7 @@ export function createStore({ dataFile }) {
 
         document.updatedAt = nowIsoString();
         document.lastEditedById = userId;
+        recordVersion(state, document, userId, "Attached photo");
 
         await persist(state);
 
@@ -571,6 +753,7 @@ export function createStore({ dataFile }) {
       return runExclusive(async () => {
         const state = await loadState();
         const document = hasDocumentAccess(state, documentId, userId);
+        assertCanEdit(getDocumentRole(state, document, userId));
         const attachment = state.attachments.find(
           (item) => item.id === attachmentId && item.documentId === documentId,
         );
@@ -590,7 +773,54 @@ export function createStore({ dataFile }) {
         );
         document.updatedAt = nowIsoString();
         document.lastEditedById = userId;
+        recordVersion(state, document, userId, "Renamed photo");
 
+        await persist(state);
+
+        return toDetail(state, document, userId);
+      });
+    },
+
+    addComment(userId, documentId, payload) {
+      return runExclusive(async () => {
+        const state = await loadState();
+        const document = hasDocumentAccess(state, documentId, userId);
+        assertCanEdit(getDocumentRole(state, document, userId));
+
+        state.comments.push({
+          id: crypto.randomUUID(),
+          documentId,
+          body: normalizeCommentBody(payload.body),
+          selectedText: normalizeSelectedText(payload.selectedText),
+          status: "open",
+          authorId: userId,
+          createdAt: nowIsoString(),
+        });
+
+        document.updatedAt = nowIsoString();
+        document.lastEditedById = userId;
+        await persist(state);
+
+        return toDetail(state, document, userId);
+      });
+    },
+
+    updateCommentStatus(userId, documentId, commentId, status) {
+      return runExclusive(async () => {
+        const state = await loadState();
+        const document = hasDocumentAccess(state, documentId, userId);
+        assertCanEdit(getDocumentRole(state, document, userId));
+        const comment = state.comments.find(
+          (item) => item.id === commentId && item.documentId === documentId,
+        );
+
+        if (!comment) {
+          throw new StoreError("Comment not found.", 404);
+        }
+
+        comment.status = normalizeCommentStatus(status);
+        document.updatedAt = nowIsoString();
+        document.lastEditedById = userId;
         await persist(state);
 
         return toDetail(state, document, userId);
@@ -601,6 +831,7 @@ export function createStore({ dataFile }) {
       return runExclusive(async () => {
         const state = await loadState();
         const document = hasDocumentAccess(state, documentId, userId);
+        assertCanEdit(getDocumentRole(state, document, userId));
         const attachmentIndex = state.attachments.findIndex(
           (item) => item.id === attachmentId && item.documentId === documentId,
         );
@@ -612,7 +843,36 @@ export function createStore({ dataFile }) {
         state.attachments.splice(attachmentIndex, 1);
         document.updatedAt = nowIsoString();
         document.lastEditedById = userId;
+        recordVersion(state, document, userId, "Removed photo");
 
+        await persist(state);
+
+        return toDetail(state, document, userId);
+      });
+    },
+
+    restoreVersion(userId, documentId, versionId) {
+      return runExclusive(async () => {
+        const state = await loadState();
+        const document = hasDocumentAccess(state, documentId, userId);
+        assertCanEdit(getDocumentRole(state, document, userId));
+        const version = state.versions.find(
+          (item) => item.id === versionId && item.documentId === documentId,
+        );
+
+        if (!version) {
+          throw new StoreError("Version not found.", 404);
+        }
+
+        document.title = version.title;
+        document.contentHtml = version.contentHtml;
+        document.layoutMode = normalizeLayoutMode(version.layoutMode);
+        document.attachmentSectionTitle = normalizeAttachmentSectionTitle(
+          version.attachmentSectionTitle,
+        );
+        document.updatedAt = nowIsoString();
+        document.lastEditedById = userId;
+        recordVersion(state, document, userId, "Restored version");
         await persist(state);
 
         return toDetail(state, document, userId);

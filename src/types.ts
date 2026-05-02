@@ -5,13 +5,14 @@ export type User = {
 };
 
 export type DocumentLayoutMode = "standard" | "two-column";
+export type SharePermission = "viewer" | "editor";
 
 export type ShareRecord = {
   id: string;
   userId: string;
   userName: string;
   userEmail: string;
-  permission: string;
+  permission: SharePermission;
   sharedAt: string;
 };
 
@@ -44,11 +45,45 @@ export type DocumentSummary = {
 export type DocumentDetail = DocumentSummary & {
   contentHtml: string;
   attachmentSectionTitle: string;
+  canEdit: boolean;
+  canManageAccess: boolean;
   shares: ShareRecord[];
   attachments: AttachmentRecord[];
+  comments: CommentRecord[];
+  versions: VersionRecord[];
 };
 
 export type DocumentGroups = {
   owned: DocumentSummary[];
   shared: DocumentSummary[];
+};
+
+export type CommentRecord = {
+  id: string;
+  body: string;
+  selectedText: string;
+  status: "open" | "resolved";
+  createdAt: string;
+  authorId: string;
+  authorName: string;
+};
+
+export type VersionRecord = {
+  id: string;
+  title: string;
+  contentHtml: string;
+  layoutMode: DocumentLayoutMode;
+  attachmentSectionTitle: string;
+  createdAt: string;
+  createdById: string;
+  createdByName: string;
+  reason: string;
+  summary: string;
+};
+
+export type PresenceRecord = {
+  userId: string;
+  userName: string;
+  activity: "viewing" | "editing";
+  lastSeen: string;
 };

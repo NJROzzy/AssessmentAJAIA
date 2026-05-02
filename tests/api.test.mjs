@@ -179,3 +179,91 @@ test("older renamed attachments promote the renamed value to the real file name"
   assert.equal(reopened.attachments[0].label, "NJR.jpg");
   assert.equal(reopened.attachments[0].fileName, "NJR.jpg");
 });
+
+test("viewer and editor permissions gate editing while comments and versions stay restorable", async (context) => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), "ajaia-docs-"));
+  const dataFile = path.join(tempDir, "app-state.json");
+
+  context.after(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const store = createStore({ dataFile });
+
+  const createdDocument = await store.createDocument("user-alice", {
+    title: "Roadmap notes",
+    contentHtml: "<p>Initial draft</p>",
+    layoutMode: "standard",
+    attachmentSectionTitle: "Roadmap visuals",
+  });
+
+  const viewerShared = await store.shareDocument(
+    "user-alice",
+    createdDocument.id,
+    "bob@ajaia.local",
+    "viewer",
+  );
+
+  assert.equal(viewerShared.shares[0].permission, "viewer");
+
+  await assert.rejects(
+    () =>
+      store.updateDocument("user-bob", createdDocument.id, {
+        title: "Roadmap notes",
+        contentHtml: "<p>Viewer should not edit</p>",
+        layoutMode: "standard",
+        attachmentSectionTitle: "Roadmap visuals",
+      }),
+    /view-only access/i,
+  );
+
+  const editorShared = await store.updateSharePermission(
+    "user-alice",
+    createdDocument.id,
+    viewerShared.shares[0].id,
+    "editor",
+  );
+
+  assert.equal(editorShared.shares[0].permission, "editor");
+  assert.equal(editorShared.canManageAccess, true);
+
+  const bobEditableView = await store.getDocumentForUser("user-bob", createdDocument.id);
+  assert.equal(bobEditableView.canEdit, true);
+  assert.equal(bobEditableView.canManageAccess, false);
+
+  const updatedDocument = await store.updateDocument("user-bob", createdDocument.id, {
+    title: "Roadmap notes revised",
+    contentHtml: "<p>Updated draft</p>",
+    layoutMode: "two-column",
+    attachmentSectionTitle: "Roadmap visuals",
+  });
+
+  assert.equal(updatedDocument.versions.length >= 2, true);
+
+  const commentedDocument = await store.addComment("user-bob", createdDocument.id, {
+    body: "Clarify this milestone.",
+    selectedText: "Updated draft",
+  });
+
+  assert.equal(commentedDocument.comments.length, 1);
+  assert.equal(commentedDocument.comments[0].status, "open");
+
+  const resolvedDocument = await store.updateCommentStatus(
+    "user-alice",
+    createdDocument.id,
+    commentedDocument.comments[0].id,
+    "resolved",
+  );
+
+  assert.equal(resolvedDocument.comments[0].status, "resolved");
+
+  const oldestVersion = resolvedDocument.versions[resolvedDocument.versions.length - 1];
+  const restoredDocument = await store.restoreVersion(
+    "user-bob",
+    createdDocument.id,
+    oldestVersion.id,
+  );
+
+  assert.equal(restoredDocument.title, "Roadmap notes");
+  assert.match(restoredDocument.contentHtml, /Initial draft/);
+});

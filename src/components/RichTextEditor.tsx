@@ -28,12 +28,14 @@ function QuickActionButton({
 
 export type RichTextEditorHandle = {
   insertAttachmentCitation: (label: string) => void;
+  getSelectedText: () => string;
 };
 
 type RichTextEditorProps = {
   title: string;
   value: string;
   layoutMode: DocumentLayoutMode;
+  editable: boolean;
   onChange: (nextValue: string) => void;
   onLayoutChange: (nextValue: DocumentLayoutMode) => void;
   onOpenAttachmentPicker: () => void;
@@ -44,6 +46,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
   title,
   value,
   layoutMode,
+  editable,
   onChange,
   onLayoutChange,
   onOpenAttachmentPicker,
@@ -56,6 +59,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
   });
   const menuRef = useRef<HTMLDivElement | null>(null);
   const pageRef = useRef<HTMLDivElement | null>(null);
+  const selectedTextRef = useRef("");
 
   const editor = useEditor({
     extensions: [
@@ -72,9 +76,19 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         class: "editor-content prose max-w-none focus:outline-none",
       },
     },
+    editable,
     immediatelyRender: false,
     onUpdate({ editor: currentEditor }) {
       onChange(currentEditor.getHTML());
+    },
+    onSelectionUpdate({ editor: currentEditor }) {
+      selectedTextRef.current = currentEditor.state.doc
+        .textBetween(
+          currentEditor.state.selection.from,
+          currentEditor.state.selection.to,
+          " ",
+        )
+        .trim();
     },
   });
 
@@ -89,6 +103,14 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       });
     }
   }, [editor, value]);
+
+  useEffect(() => {
+    if (!editor) {
+      return;
+    }
+
+    editor.setEditable(editable);
+  }, [editor, editable]);
 
   useEffect(() => {
     if (!menuOpen) {
@@ -128,6 +150,9 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       const citation = `[Photo: ${label}] `;
       editor.chain().focus().insertContent(citation).run();
     },
+    getSelectedText() {
+      return selectedTextRef.current;
+    },
   }), [editor]);
 
   function runEditorAction(action: () => void) {
@@ -151,10 +176,11 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
   return (
     <section className="editor-card">
-      <EditorToolbar editor={editor} />
+      <EditorToolbar editor={editor} editable={editable} />
       <div className="editor-gesture-hint">
-        Right-click inside the page to open a compact quick-actions strip near the
-        start of the writing area.
+        {editable
+          ? "Right-click inside the page to open a compact quick-actions strip near the start of the writing area."
+          : "View-only access is enabled for this document."}
       </div>
 
       <div className="paper-frame">
@@ -173,7 +199,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             <EditorContent editor={editor} />
           </div>
 
-          {menuOpen && editor ? (
+          {menuOpen && editor && editable ? (
             <div
               ref={menuRef}
               className="editor-context-menu"

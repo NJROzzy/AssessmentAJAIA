@@ -1,4 +1,10 @@
-import type { DocumentDetail, DocumentGroups, User } from "./types";
+import type {
+  DocumentDetail,
+  DocumentGroups,
+  PresenceRecord,
+  SharePermission,
+  User,
+} from "./types";
 
 let demoUserId = "";
 const rawApiBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim() ?? "";
@@ -87,7 +93,17 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
-  shareDocument(documentId: string, payload: { email: string }) {
+  updateSharePermission(
+    documentId: string,
+    shareId: string,
+    payload: { permission: SharePermission },
+  ) {
+    return request<DocumentDetail>(`/api/documents/${documentId}/shares/${shareId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+  shareDocument(documentId: string, payload: { email: string; permission: SharePermission }) {
     return request<DocumentDetail>(`/api/documents/${documentId}/share`, {
       method: "POST",
       body: JSON.stringify(payload),
@@ -127,5 +143,38 @@ export const api = {
         method: "DELETE",
       },
     );
+  },
+  addComment(
+    documentId: string,
+    payload: { body: string; selectedText: string },
+  ) {
+    return request<DocumentDetail>(`/api/documents/${documentId}/comments`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  updateCommentStatus(
+    documentId: string,
+    commentId: string,
+    payload: { status: "open" | "resolved" },
+  ) {
+    return request<DocumentDetail>(`/api/documents/${documentId}/comments/${commentId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+  restoreVersion(documentId: string, versionId: string) {
+    return request<DocumentDetail>(`/api/documents/${documentId}/versions/${versionId}/restore`, {
+      method: "POST",
+    });
+  },
+  heartbeatPresence(
+    documentId: string,
+    payload: { activity: "viewing" | "editing" },
+  ) {
+    return request<{ activeUsers: PresenceRecord[] }>(`/api/documents/${documentId}/presence`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   },
 };
